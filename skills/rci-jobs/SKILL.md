@@ -13,12 +13,16 @@ else it runs over ssh on the login node. Do not call `sbatch` yourself, and neve
 ```bash
 rci submit [sbatch options] slurm/train.batch [script args]   # stdout: the job id
 rci wait JOBID [JOBID...]     # blocks until all end; exit 0 only if all COMPLETED
-rci logs JOBID [N]            # last N lines (default 100) of stdout/stderr
-rci -- squeue --me            # any command on the login node
-rci -- scancel JOBID
-rci -- sacct -X -j JOBID -o JobID,JobName,State,ExitCode,Elapsed,MaxRSS
-rci -- sinfo -s               # partitions and free nodes
+rci status [JOBID...]         # state, time, exit code, peak memory, node/reason
+rci avail                     # free GPUs/CPUs/memory and partition time limits
+rci logs JOBID [N]            # last N lines (default 100); array task: JOBID_TASK
+rci -- scancel JOBID          # any other command on the login node
 ```
+
+Use `rci status` and `rci avail` instead of hand-written `squeue`/`sacct`/`sinfo`:
+their output is compact. Without job ids, `status` shows your active jobs and those
+that ended in the last day. Do not run `job-history` or `rci_load`: their tables are
+made for people and can be very long.
 
 ## What `submit` does (and why the rules below exist)
 
@@ -70,7 +74,8 @@ Which checkout is the "RCI checkout":
 Do not poll `squeue` in a loop. Run `rci wait JOBID` as a background command
 (it checks `sacct` every 60 s, `RCI_POLL` to change) and continue when it exits;
 then read `rci logs JOBID` and the outputs. Exit status 0 means COMPLETED;
-otherwise the printed table shows FAILED / TIMEOUT / OUT_OF_MEMORY / CANCELLED.
+otherwise the printed table shows FAILED / TIMEOUT / OUT_OF_MEMORY / CANCELLED,
+followed by the last 20 log lines of up to 3 failed jobs. An unknown job id is an error.
 
 ## Getting results to a machine without the shared home
 
@@ -80,7 +85,7 @@ rsync -a rci:projects/X/results/run1/ results/run1/    # or login3.rci.cvut.cz:.
 
 ## Cluster facts
 
-- Partitions (`rci -- sinfo -s` for live state): `cpufast`/`gpufast`/`amdfast`/
+- Partitions (`rci avail` for live state): `cpufast`/`gpufast`/`amdfast`/
   `amdgpufast`/`h200fast` max 4 h; `cpu`/`gpu`/`amd`/`amdgpu`/`h200` 1 day;
   `*long` 3 days; `*extralong` 21-42 days. Short jobs start sooner: request
   the smallest time that fits.

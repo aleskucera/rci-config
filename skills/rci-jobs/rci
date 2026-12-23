@@ -3,6 +3,8 @@
 #
 #   rci submit [sbatch options] script.batch [script args]   prints the job id
 #   rci wait JOBID...      block until the jobs end; exit 0 only if all COMPLETED
+#   rci status [JOBID...]  your active jobs + those ended in the last day, or JOBIDs
+#   rci avail              free GPUs/CPUs/memory per group of nodes
 #   rci logs JOBID [N]     last N (default 100) lines of the job's stdout/stderr
 #   rci -- CMD [ARGS]      run any command on the login node (squeue, scancel, ...)
 #
@@ -125,16 +127,147 @@ _cleanup() {
     [ "$ok" = 1 ] && rm -rf "$snap" && echo "removed $snap" || echo "copy-back failed; kept $snap"
 }
 
+# Compact tab-separated job table: active, then failed, then completed. Array
+# tasks in the same state share a row ("123 x40"); failed ones are listed singly.
+_status() {
+    local ids sq=(--me) sa=(-S now-1days)
+    set -- ${*//,/ }
+    ids=$(IFS=,; echo "$*")
+    [ -z "$ids" ] || { sq=(-j "$ids"); sa=(-j "$ids"); }
+    {
+        squeue -h -r "${sq[@]}" -t PD,R,S,CF,CG -o 'Q|%i|%T|%M|%l||%R|%P|%j' 2>/dev/null || true
+        sacct -n -P --units=M "${sa[@]}" \
+            -o JobID,State,Elapsed,Timelimit,ExitCode,NodeList,Partition,JobName,MaxRSS | sed 's/^/A|/'
+    } | awk -F'|' -v ids="$ids" '
+        function secs(t,   d, h, n) {
+            n = split(t, d, "-"); split(d[n], h, ":")
+            return (n > 1 ? d[1] * 86400 : 0) + (h[3] == "" ? h[1] * 60 + h[2] : h[1] * 3600 + h[2] * 60 + h[3])
+        }
+        function add(id, st, el, lim, ex, where, part, name,   base, k, sec) {
+            base = id; sub(/_.*/, "", base); seen[base] = 1
+            sec = st == "COMPLETED" ? 3 : (st ~ ACTIVE ? 1 : 2)
+            k = id
+            if (id ~ /_/ && (sec != 2 || st == "CANCELLED" || ++nfail[base] > 10))
+                k = base SUBSEP st (st == "PENDING" ? where : "")
+            if (!(k in cnt)) {
+                key[++n] = k; first[k] = id; group[k] = base; section[k] = sec; state[k] = st
+                time[k] = el; limit[k] = lim; code[k] = ex; loc[k] = where; pt[k] = part; nm[k] = name
+            }
+            cnt[k]++
+            if (secs(el) > secs(time[k])) time[k] = el
+            if (loc[k] != where) loc[k] = "(several)"
+            if (code[k] != ex) code[k] = "(several)"
+            owner[id] = k
+        }
+        BEGIN {
+            ACTIVE = "^(PENDING|RUNNING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|SUSPENDED|CONFIGURING|COMPLETING|SIGNALING|STAGE_OUT|STOPPED)$"
+            cap = ids == "" ? 20 : 1e9
+        }
+        $1 == "Q" { if (ids == "" && $9 == "rci-cleanup") next
+                    b = $2; sub(/_.*/, "", b); live[$2] = queued[b] = 1
+                    add($2, $3, $4, $5, "", $7, $8, $9); next }
+        $2 ~ /\./ { b = $2; sub(/\..*/, "", b); k = owner[b]   # job step: only its memory matters
+                    if (k != "" && $10 + 0 > mem[k]) mem[k] = $10 + 0; next }
+        {
+            split($3, w, " ")
+            b = $2; sub(/_.*/, "", b)
+            if ($2 in live || (w[1] ~ ACTIVE && b in queued)) next
+            if (ids == "" && $9 == "rci-cleanup") next
+            add($2, w[1], $4, $5, $6, $7, $8, $9)
+        }
+        END {
+            if (n) print "JOBID\tSTATE\tTIME/LIMIT\tEXIT\tPEAKMEM\tNODE/REASON\tPARTITION\tNAME"
+            else if (ids == "") print "no active jobs, none ended in the last day"
+            for (s = 1; s <= 3; s++) {
+                shown = 0; left = 0
+                for (i = n; i >= 1; i--) {
+                    k = key[i]
+                    if (section[k] != s) continue
+                    if (++shown > cap) { left++; continue }
+                    printf "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\n", \
+                        (cnt[k] > 1 ? group[k] " x" cnt[k] : first[k]), state[k], time[k], limit[k], \
+                        (code[k] == "" ? "-" : code[k]), (mem[k] ? sprintf("%.1fG", mem[k] / 1024) : "-"), \
+                        loc[k], pt[k], nm[k]
+                }
+                if (left) print "... " left " more " (s == 1 ? "active" : s == 2 ? "failed/cancelled" : "completed") " rows"
+            }
+            m = split(ids, want, ",")
+            for (i = 1; i <= m; i++) {
+                b = want[i]; sub(/_.*/, "", b)
+                if (!(b in seen)) { print "unknown job " want[i]; bad = 1 }
+            }
+            exit bad
+        }'
+}
+
+# One line per group of nodes that serve the same partitions.
+_avail() {
+    { sinfo -h -o 'P|%R|%a|%l' | sort -u; scontrol show node --oneliner; } | awk '
+        function val(key) {
+            return match($0, " " key "=[^ ]*") ? substr($0, RSTART + length(key) + 2, RLENGTH - length(key) - 2) : ""
+        }
+        function tres(s, key) {
+            return match("," s, "," key "=[0-9]+") ? substr("," s, RSTART + length(key) + 2, RLENGTH - length(key) - 2) + 0 : 0
+        }
+        /^P\|/ { split($0, f, "|"); if (f[3] == "up") limit[f[2]] = f[4]; next }
+        {
+            g = val("Partitions"); if (g == "") next
+            if (!(g in total)) order[++n] = g
+            total[g]++
+            if (tolower(val("State")) ~ /down|drain|fail|maint|not_responding/) next
+            up[g]++
+            cfg = val("CfgTRES"); al = val("AllocTRES")
+            c = tres(cfg, "cpu") - tres(al, "cpu"); u = tres(cfg, "gres/gpu") - tres(al, "gres/gpu")
+            m = int((val("RealMemory") - val("AllocMem")) / 1024)
+            cpu[g] += c; cput[g] += tres(cfg, "cpu"); gpu[g] += u; gput[g] += tres(cfg, "gres/gpu")
+            if (c > cmax[g]) cmax[g] = c
+            if (u > gmax[g]) gmax[g] = u
+            if (m > mmax[g]) mmax[g] = m
+            gres = val("Gres")
+            if (match(gres, /gpu:[A-Za-z][^:(,]*/)) type[g] = substr(gres, RSTART + 4, RLENGTH - 4)
+        }
+        END {
+            print "free/total; max = most free on any one node (each resource separately)"
+            for (i = 1; i <= n; i++) {
+                g = order[i]; out = ""
+                m = split(g, p, ",")
+                for (j = 1; j <= m; j++) if (p[j] in limit) out = out " " p[j] "(" limit[p[j]] ")"
+                if (out == "") continue
+                if (gput[g]) printf "gpu %d/%d max %d %s, ", gpu[g], gput[g], gmax[g], type[g]
+                printf "cpu %d/%d max %d, mem max %dG, nodes up %d/%d:%s\n", \
+                    cpu[g], cput[g], cmax[g], mmax[g], up[g], total[g], out
+            }
+        }'
+}
+
 _wait() {
-    local ids st
+    local ids st rows id missing tries=0
+    set -- ${*//,/ }
+    for id in "$@"; do [[ $id =~ ^[0-9]+([_+].*)?$ ]] || die "not a job id: $id"; done
     ids=$(IFS=,; echo "$*")
     while :; do
-        st=$(sacct -n -X -P -o State -j "$ids" 2>/dev/null | awk '{print $1}' | sort -u)
-        [ -n "$st" ] && ! grep -qE '^(PENDING|RUNNING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|SUSPENDED|CONFIGURING|COMPLETING|SIGNALING|STAGE_OUT|STOPPED)$' <<<"$st" && break
+        if rows=$(sacct -n -X -P -o JobID,State -j "$ids" 2>/dev/null); then
+            missing=""
+            for id in "$@"; do grep -qE "^${id%%[_+]*}[_+|]" <<<"$rows" || missing+=" $id"; done
+            if [ -n "$missing" ]; then
+                # Accounting can lag a fresh submit, so only give up after a few looks.
+                [ $((++tries)) -lt 4 ] || die "unknown job:$missing"
+                sleep "${RCI_POLL:-15}"; continue
+            fi
+            tries=0
+            st=$(cut -d'|' -f2 <<<"$rows" | awk '{print $1}' | sort -u)
+            grep -qE '^(PENDING|RUNNING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|SUSPENDED|CONFIGURING|COMPLETING|SIGNALING|STAGE_OUT|STOPPED)$' <<<"$st" || break
+        fi
         sleep "${RCI_POLL:-60}"
     done
-    sacct -X -j "$ids" -o JobID%18,JobName%28,Partition%14,State%14,ExitCode,Elapsed,NodeList%12
-    [ "$st" = COMPLETED ]
+    _status "$@" || true
+    [ "$st" = COMPLETED ] && return
+    # Show why: the log tails of the first few failures.
+    for id in $(awk -F'|' '$2 !~ /^(COMPLETED|CANCELLED)/ && ++n <= 3 {print $1}' <<<"$rows"); do
+        echo "--- $id"
+        (_logs "$id" 20) 2>&1 || true
+    done
+    return 1
 }
 
 _logs() {
@@ -205,15 +338,17 @@ submit() {
     on_rci _submit "$rproj" "$sha" "$id" "$prefix" "$@"
 }
 
-usage() { sed -n '2,12p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 cmd=${1:-}; shift || true
 case "$cmd" in
     submit) [ $# -gt 0 ] || usage 1; submit "$@" ;;
+    status) on_rci _status "$@" ;;
+    avail) on_rci _avail ;;
     wait) [ $# -gt 0 ] || usage 1; on_rci _wait "$@" ;;
     logs) [ $# -gt 0 ] || usage 1; on_rci _logs "$@" ;;
     --) [ $# -gt 0 ] || usage 1; on_rci "$@" ;;
-    _submit | _wait | _logs) "$cmd" "$@" ;; # entry point when run over ssh
+    _submit | _wait | _logs | _status | _avail) "$cmd" "$@" ;; # entry point when run over ssh
     -h | --help | help) usage ;;
     *) usage 1 ;;
 esac

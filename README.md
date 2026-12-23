@@ -88,8 +88,10 @@ bash install_agents.sh     # on each machine: ~/.local/bin/rci + skill symlinks
 ```bash
 rci submit [sbatch options] slurm/train.batch [args]   # prints the job id
 rci wait JOBID...                                       # exit 0 iff all COMPLETED
+rci status [JOBID...]                                   # compact job table
+rci avail                                               # free GPUs/CPUs per node group
 rci logs JOBID [N]
-rci -- squeue --me                                      # anything on the login node
+rci -- scancel JOBID                                    # anything on the login node
 ```
 
 `rci submit` runs every job from its own snapshot of the git working tree
