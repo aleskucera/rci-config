@@ -1,0 +1,189 @@
+#!/bin/bash
+set -euo pipefail
+
+# rci-load: fixed version of the server-provided /usr/local/bin/rci_load.
+#
+# The server script is not writable by users, so this wrapper patches a copy at
+# runtime and runs that. The copy is cached under ~/.cache/rci-config and is
+# regenerated whenever the upstream script changes (matched by content hash).
+#
+# Bugs fixed - all three are field-width truncations that silently drop data:
+#
+# 1. Running jobs were counted from `squeue --noheader -t running`, i.e. Slurm's
+#    default format "%.18i %.9P ...". The partition column is clamped to 9
+#    characters, so a partition named longer than 9 chars (e.g.
+#    "h200extralong") never matches the full name that `scontrol show
+#    partitions` reports, and its JOBS_R column stays 0 even while jobs run.
+#    Fix: ask squeue for an explicit format with a full-width partition column
+#    (%.64P; 64 is Slurm's PARTITION_NAME_LEN) that keeps the column order.
+#
+# 2/3. The printed row labels are truncated too: partitions are printed 8 wide
+#    ("h200extralong" -> "h200extr") and nodes 5 wide ("h20001" -> "h2000"), so
+#    rows look mislabelled or duplicated. Fix: widen both name columns and slide
+#    the matching header word / '=' rule right by the same amount.
+#
+# If a patch site no longer matches (cluster admins changed the script), the
+# wrapper warns and runs whatever it did manage to patch, rather than failing.
+#
+# Env:
+#   RCI_LOAD_ORIG=/path/rci_load  use a different upstream script (for testing)
+#   RCI_LOAD_NO_PATCH=1           run the upstream script exactly as-is
+#   RCI_LOAD_QUIET=1              do not print the "patched N/M sites" notice
+
+ORIG="${RCI_LOAD_ORIG:-/usr/local/bin/rci_load}"
+
+if [ ! -r "$ORIG" ]; then
+    echo "rci-load: cannot read $ORIG" >&2
+    exit 1
+fi
+
+if [ "${RCI_LOAD_NO_PATCH:-0}" = "1" ]; then
+    exec perl "$ORIG" "$@"
+fi
+
+if ! command -v perl >/dev/null 2>&1; then
+    echo "rci-load: perl not found in PATH" >&2
+    exit 1
+fi
+
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/rci-config"
+mkdir -p "$cache_root"
+
+if command -v sha256sum >/dev/null 2>&1; then
+    fingerprint="$(sha256sum "$ORIG" | cut -c1-16)"
+else
+    fingerprint="$(cksum "$ORIG" | cut -d' ' -f1,2 | tr ' ' '-')"
+fi
+cached="$cache_root/rci_load.patched-$fingerprint"
+
+if [ ! -s "$cached" ]; then
+    tmp="$(mktemp "$cache_root/.rci_load.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+
+    if ! perl - "$ORIG" "$tmp" <<'PERL'
+my ($src, $dst) = @ARGV;
+open my $in, '<', $src or die "rci-load: cannot read $src: $!\n";
+my $text = do { local $/; <$in> };
+close $in;
+
+my (@applied, @already, @skipped);
+
+sub patch {
+    my ($name, $from, $to) = @_;
+    if ($text =~ s/\Q$from\E/$to/) { push @applied, $name }
+    elsif (index($text, $to) >= 0) { push @already, $name }
+    else                           { push @skipped, $name }
+}
+
+# 1. squeue partition column: default %.9P -> full width, order preserved.
+patch('squeue-running-format',
+      q{`squeue --noheader -t running`},
+      q{`squeue --noheader -t running -o "%.18i %.64P"`});
+
+# 2/3. Widen a truncated name column. The header word and the '=' rule under it
+# must move right by exactly the number of columns the picture gains, so derive
+# that from the replacement instead of hand-counting spaces.
+#
+# Every site is classified before it is touched, so running the wrapper on an
+# already-patched copy is a no-op rather than a double shift.
+sub widen {
+    my (%a) = @_;
+    my $shift = length($a{to}) - length($a{from});
+    $shift > 0 or die "rci-load: widen($a{name}) does not widen anything\n";
+
+    my $classify = sub {
+        my ($found, $original, $wanted) = @_;
+        return 'already' if defined $found && $found == $wanted;
+        return 'apply'   if defined $found && $found == $original;
+        return 'skip';
+    };
+
+    # The name column itself.
+    if ($text =~ /\Q$a{to}\E/) { push @already, "$a{name}-picture" }
+    elsif ($text =~ s/\Q$a{from}\E/$a{to}/) { push @applied, "$a{name}-picture" }
+    else { push @skipped, "$a{name}-picture" }
+
+    # Header word: slide right by the same number of columns.
+    my $want_gap = $a{gap} + $shift;
+    if ($text =~ /^(\Q$a{head}\E)( +)(?=\Q$a{next_head}\E)/m) {
+        my $state = $classify->(length($2), $a{gap}, $want_gap);
+        if ($state eq 'apply') {
+            $text =~ s/^(\Q$a{head}\E)( +)(?=\Q$a{next_head}\E)/$1 . (' ' x $want_gap)/me;
+            push @applied, "$a{name}-header";
+        } elsif ($state eq 'already') { push @already, "$a{name}-header" }
+        else { push @skipped, "$a{name}-header" }
+    } else {
+        push @skipped, "$a{name}-header";
+    }
+
+    # The '=' rule directly under that header, grown to the new total width.
+    # Anchored to the header so the two tables' rules can't be swapped.
+    my $rule_re = qr/^\Q$a{head}\E.*\n(={3,})[ \t]*$/m;
+    if ($text =~ $rule_re) {
+        my $found = length($1);
+        my $state = $classify->($found, $a{rule_len}, $a{rule_len} + $shift);
+        if ($state eq 'apply') {
+            my $want = $a{rule_len} + $shift;
+            $text =~ s/^(\Q$a{head}\E.*\n)(={3,})[ \t]*$/$1 . ('=' x $want)/me;
+            push @applied, "$a{name}-rule";
+        } elsif ($state eq 'already') { push @already, "$a{name}-rule" }
+        else { push @skipped, "$a{name}-rule" }
+    } else {
+        push @skipped, "$a{name}-rule";
+    }
+}
+
+widen(
+    name      => 'node',
+    from      => q{@<<<< @<<<<<<<<},
+    to        => q{@<<<<<<<<<<<<<<<< @<<<<<<<<},
+    head      => 'Node',
+    next_head => 'STATE',
+    gap       => 2,
+    rule_len  => 81,
+);
+
+widen(
+    name      => 'partition',
+    from      => q{@<<<<<<<  @####},
+    to        => q{@<<<<<<<<<<<<<<<<  @####},
+    head      => 'Partition',
+    next_head => 'CPU_A',
+    gap       => 1,
+    rule_len  => 121,
+);
+
+open my $out, '>', $dst or die "rci-load: cannot write $dst: $!\n";
+print {$out} $text;
+close $out or die "rci-load: cannot write $dst: $!\n";
+
+my $total = @applied + @already + @skipped;
+my $note  = @already ? ' (' . scalar(@already) . ' already fixed upstream)' : '';
+print STDERR "rci-load: patched " . scalar(@applied) . "/$total upstream sites$note\n"
+    if (@applied || @already) && !$ENV{RCI_LOAD_QUIET};
+if (@skipped) {
+    print STDERR "rci-load: WARNING could not apply [" . join(', ', @skipped)
+        . "] - upstream no longer matches, output may still be wrong\n";
+}
+PERL
+    then
+        rm -f "$tmp"
+        trap - EXIT
+        echo "rci-load: patching failed, running upstream unpatched" >&2
+        exec perl "$ORIG" "$@"
+    fi
+
+    if ! perl -c "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        trap - EXIT
+        echo "rci-load: patched copy failed a syntax check, running upstream unpatched" >&2
+        exec perl "$ORIG" "$@"
+    fi
+
+    mv "$tmp" "$cached"
+    trap - EXIT
+    # Keep only the newest few patched copies (one per upstream revision).
+    ls -1t "$cache_root"/rci_load.patched-* 2>/dev/null | tail -n +6 | xargs -r rm -f --
+fi
+
+exec perl "$cached" "$@"
