@@ -138,11 +138,19 @@ _wait() {
 }
 
 _logs() {
-    local jid=$1 n=${2:-100} snap="" src="" stdout="" stderr="" p seen=""
+    local jid=$1 n=${2:-100} snap="" src="" stdout="" stderr="" p seen="" info
     if [ -f "$HOME/.rci/jobs/$jid" ]; then
         . "$HOME/.rci/jobs/$jid"
+    elif [ -f "$HOME/.rci/jobs/${jid%%_*}" ]; then # array task: only the array has a record
+        . "$HOME/.rci/jobs/${jid%%_*}"
+        if info=$(scontrol show job "$jid" 2>/dev/null); then
+            stdout=$(sed -n 's/.*StdOut=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+            stderr=$(sed -n 's/.*StdErr=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+        else # 4294967294 is SLURM's "no task id yet" at submit time
+            stdout=${stdout//4294967294/${jid#*_}} stderr=${stderr//4294967294/${jid#*_}}
+        fi
     else # not submitted via rci: ask SLURM (works until the job leaves its memory)
-        local info; info=$(scontrol show job "$jid" 2>/dev/null) || die "no record of job $jid"
+        info=$(scontrol show job "$jid" 2>/dev/null) || die "no record of job $jid"
         stdout=$(sed -n 's/.*StdOut=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
         stderr=$(sed -n 's/.*StdErr=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
     fi
