@@ -91,8 +91,22 @@ rsync -a rci:projects/X/results/run1/ results/run1/    # or login3.rci.cvut.cz:.
   `amdgpufast`/`h200fast` max 4 h; `cpu`/`gpu`/`amd`/`amdgpu`/`h200` 1 day;
   `*long` 3 days; `*extralong` 21-42 days. Short jobs start sooner: request
   the smallest time that fits.
-- H200 GPUs: `--partition=h200 --gres=gpu:nvidia_h200_nvl:N`; elsewhere
-  `--gpus-per-node=N`.
-- Large data lives in `/mnt/personal/$USER`; `/home` is shared but quota'd.
+- Always pass `--time` and `--mem`: no partition sets a default for either.
+- Pick the smallest GPU that is enough; do not put a job on H200 that fits an A100:
+  - V100 32 GB (`gpu*`): quick tests and supporting jobs. Often the easiest to get, but
+    lacks newer features such as native bf16.
+  - A100 40 GB (`amdgpu*`): tests, short jobs and longer trainings.
+  - H200 141 GB (`h200*`): long or multi-GPU trainings that need the memory or speed.
+- GPUs: `--gpus-per-node=N`, on H200 `--gres=gpu:nvidia_h200_nvl:N`. GPU partitions
+  reject plain `--gpus=N`. At most 6 GPUs per user across all running jobs.
+- Code compiled for the host CPU on Intel nodes (`n*`) does not run on AMD nodes
+  (`a*`, `g*`, `h*`): build it on the kind of node that will run it.
+- Python environments: use `uv`. Modules (`ml`) also exist, but need a login shell:
+  start the batch script with `#!/bin/bash -l`.
+- Put datasets, checkpoints and large outputs in `/mnt/personal/$USER`, not `/home`.
+- If jobs fail only on one node or GPU, suspect the hardware: resubmit with
+  `--exclude=NODE` and tell the user, who can mail the admins.
+- Node specs, CPU/RAM per GPU, user limits, storage quotas and local scratch:
+  [CLUSTER.md](CLUSTER.md). Read it when sizing a job or choosing where data goes.
 - `rci logs` resolves logs even after the snapshot is gone. For jobs not
   submitted with `rci`, it only works while SLURM still remembers the job.
