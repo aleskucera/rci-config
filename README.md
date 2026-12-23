@@ -75,6 +75,34 @@ Put each project in `~/projects/<name>/`. The scripts look there and auto-detect
 
 Singularity images go in `/mnt/personal/<user>/singularity/<project>.sif`.
 
+## For coding agents: `rci` + the `rci-jobs` skill
+
+The commands below are interactive. Agents (Claude Code, Codex, Gemini CLI) use
+`rci` instead: one non-interactive command that works the same on the laptop,
+dgx07, dasenka and RCI itself, and a skill that tells agents how to use it.
+
+```bash
+bash install_agents.sh     # on each machine: ~/.local/bin/rci + skill symlinks
+```
+
+```bash
+rci submit [sbatch options] slurm/train.batch [args]   # prints the job id
+rci wait JOBID...                                       # exit 0 iff all COMPLETED
+rci status [JOBID...]                                   # compact job table
+rci avail                                               # free GPUs/CPUs per node group
+rci logs JOBID [N]
+rci -- scancel JOBID                                    # anything on the login node
+```
+
+`rci submit` runs every job from its own snapshot of the git working tree
+(uncommitted changes included) under `~/.rci/runs/`, so editing code or batch files
+afterwards cannot change a queued or running job. Git-ignored paths (`.venv`,
+`checkpoints/`, `slurm/out/`, ...) are symlinked from the checkout, and an
+`afterany` cleanup job removes the snapshot when the job ends. From machines
+without the RCI home (laptop, dasenka) the snapshot is pushed to
+`~/projects/<repo>` on RCI first. Details and batch-script rules:
+[`skills/rci-jobs/SKILL.md`](skills/rci-jobs/SKILL.md).
+
 ## Commands (on RCI)
 
 | Command | What it does |
@@ -87,6 +115,7 @@ Singularity images go in `/mnt/personal/<user>/singularity/<project>.sif`.
 | `job-logs` | Finds and `tail -f`'s the log file of a running job. |
 | `run-jupyter` | Submits a Jupyter notebook as a SLURM batch job. Prints the SSH tunnel command to run locally. Remembers last settings. |
 | `submit-job` | Submits an arbitrary command (e.g. a training script) as a SLURM batch job. Run from inside the project directory - unlike the commands above, it uses `$PWD` rather than `~/projects/<name>`. See [Submitting batch jobs](#submitting-batch-jobs). |
+| `rci-load` | Fixed version of the cluster's own `rci_load` usage report. Running as `rci_load` too (via a bashrc function). See [Cluster usage report](#cluster-usage-report). |
 
 ### Filtering job history
 
@@ -152,6 +181,44 @@ Submitted batch job 123456
 It writes logs to `slurm/out/<job-name>-<job-id>.{out,err}` and keeps a permanent copy of the exact script it submitted in `slurm/generated/<job-name>-<job-id>.sh` (unlike `run-jupyter`, which deletes its generated script after submission - a one-off batch job is worth keeping a reproducible record of, an ephemeral Jupyter kernel isn't).
 
 Jobs that need `--array` or multiple backgrounded processes in one allocation are still better off as a hand-written `.batch` file - `submit-job` doesn't try to template those.
+
+### Cluster usage report
+
+`rci-load` is a corrected version of the server-provided `/usr/local/bin/rci_load`
+node/partition usage report. You can't edit the server script, so the wrapper
+patches a copy at runtime and runs that from `~/.cache/rci-config` (keyed by the
+upstream file's hash, so it regenerates if the admins change the script).
+
+Three upstream bugs are fixed, all of them field-width truncation:
+
+- Running jobs are counted from `squeue`'s default format, whose partition column
+  is clamped to 9 characters (`%.9P`). Any partition named longer than that -
+  `h200extralong`, for example - never matches the full name Slurm reports
+  elsewhere, so its `JOBS_R` column always reads **0** even while your job runs.
+- Partition rows are printed 8 characters wide, so the row is labelled
+  `h200extr` regardless of the real partition.
+- Node rows are printed 5 characters wide, so `h20001` and `h20002` both appear
+  as `h2000` and look like a duplicated row.
+
+The wrapper is installed as a shell **function** named `rci_load` in your
+`.bashrc` (see `configure_rci.sh`). A function is required because
+`/usr/local/bin` comes *before* `~/rci-config/commands/rci` in `PATH`, so a
+same-named file would never win. Typing `rci_load` therefore gives you the fixed
+output with no new command to remember.
+
+```bash
+rci_load              # fixed report (the function)
+command rci_load      # the untouched server script
+RCI_LOAD_NO_PATCH=1 rci-load   # same, but explicitly unpatched
+RCI_LOAD_QUIET=1 rci-load      # suppress the "patched N/7 upstream sites" notice
+```
+
+If the server script ever changes shape, the wrapper prints which patch sites it
+could not apply and still runs, rather than failing - the notice is a hint to
+check the offsets in `commands/rci/rci-load`. Note it fixes the *report*; the
+upstream `expand_jobs` helper also has a separate latent bug (it matches `$_`
+instead of its argument, so job-array fan-out is never counted for pending jobs)
+that the wrapper deliberately leaves alone.
 
 ## Commands (locally)
 

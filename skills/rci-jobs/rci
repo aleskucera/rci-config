@@ -1,0 +1,358 @@
+#!/bin/bash
+# rci - non-interactive SLURM access to the RCI cluster from any machine.
+#
+#   rci submit [sbatch options] script.batch [script args]   prints the job id
+#   rci wait JOBID...      block until the jobs end; exit 0 only if all COMPLETED
+#   rci status [JOBID...]  your active jobs + those ended in the last day, or JOBIDs
+#   rci avail              free GPUs/CPUs/memory per group of nodes
+#   rci logs JOBID [N]     last N (default 100) lines of the job's stdout/stderr
+#   rci -- CMD [ARGS]      run any command on the login node (squeue, scancel, ...)
+#
+# On the RCI login node it calls SLURM directly; anywhere else it runs itself on
+# the login node over ssh, so nothing has to be installed on RCI for it to work.
+# `submit` runs the job from a frozen snapshot of the current git tree (see
+# SKILL.md next to this file); a follow-up job deletes the snapshot afterwards.
+set -euo pipefail
+
+SELF=$(realpath "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo "$0")
+die() { echo "rci: $*" >&2; exit 1; }
+SSH_OPTS=(-o BatchMode=yes -o LogLevel=ERROR)
+
+rci_host() {
+    [ -n "${RCI_HOST:-}" ] && { echo "$RCI_HOST"; return; }
+    # Use the `rci` ssh alias where one is configured, else the login node directly.
+    if [ "$(ssh -G rci 2>/dev/null | awk '$1=="hostname"{print $2}')" != rci ]; then echo rci
+    else echo login3.rci.cvut.cz; fi
+}
+
+# True on a machine whose sbatch can reach the controller (the login node).
+# dgx07 has sbatch too, but the controller refuses it there.
+on_login() {
+    [ -z "${RCI_HOST:-}" ] && command -v squeue >/dev/null &&
+        timeout 5 squeue -h --me -j 0 >/dev/null 2>&1
+}
+
+# True when $HOME is the RCI home share, so the login node sees this checkout as-is.
+# ponytail: matches RCI's NFS export name; set RCI_SHARED=0/1 if it ever changes.
+shared_home() {
+    case "${RCI_SHARED:-}" in 1) return 0 ;; 0) return 1 ;; esac
+    df -P "$HOME" 2>/dev/null | awk 'NR==2{exit !($1 ~ /^rcidata:/)}'
+}
+
+# Run an internal function (or plain command) on the login node.
+on_rci() {
+    if on_login; then "$@"; return; fi
+    local q; q=$(printf '%q ' "$@")
+    # The script ships itself over stdin; internal functions start with `_`.
+    case "$1" in
+        _*) ssh "${SSH_OPTS[@]}" "$(rci_host)" "bash -s -- $q" <"$SELF" ;;
+        *) ssh "${SSH_OPTS[@]}" "$(rci_host)" "$q" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- login node --
+
+# _submit SRC SHA ID PREFIX [sbatch args...]
+_submit() {
+    local src=$1 sha=$2 id=$3 prefix=$4; shift 4
+    case "$src" in /*) ;; *) src="$HOME/$src" ;; esac
+    [ -d "$src" ] || die "no checkout at $src on RCI (clone the project there first)"
+    local snap="$HOME/.rci/runs/$id" rec="$HOME/.rci/jobs"
+    mkdir -p "$snap" "$rec"
+    trap 'rm -rf "$snap"' ERR
+
+    git -C "$src" archive "$sha" | tar -x -C "$snap"
+    # Submodules (one level): extract each recorded commit from its own repo.
+    git -C "$src" ls-tree -r "$sha" | while IFS=$'\t' read -r meta path; do
+        set -- $meta
+        [ "$2" = commit ] || continue
+        [ -e "$src/$path/.git" ] || die "submodule $path is not initialised in $src"
+        mkdir -p "$snap/$path"
+        git -C "$src/$path" archive "$3" | tar -x -C "$snap/$path"
+        git -C "$src/$path" update-ref -d "refs/rci/$id" 2>/dev/null || true
+    done
+    git -C "$src" update-ref -d "refs/rci/$id" 2>/dev/null || true
+
+    # Git-ignored inputs and output dirs (.venv, .env, checkpoints/, logs/,
+    # slurm/out/, ...) are symlinked back to the source checkout, so jobs find
+    # their inputs and whatever they write there outlives the snapshot.
+    git -C "$src" ls-files -z -o -i --exclude-standard --directory |
+        while IFS= read -r -d '' p; do
+            p=${p%/}
+            case "/$p/" in */__pycache__/* | */.pytest_cache/* | */.ruff_cache/*) continue ;; esac
+            [ -e "$snap/$p" ] || [ -L "$snap/$p" ] && continue
+            mkdir -p "$(dirname "$snap/$p")"
+            ln -s "$src/$p" "$snap/$p"
+        done
+    printf 'commit=%s\nsrc=%s\n' "$sha" "$src" >"$snap/.rci-snapshot"
+
+    cd "$snap/$prefix"
+    local out jid
+    out=$(RCI_COMMIT=$sha RCI_SRC=$src RCI_SNAPSHOT=$snap sbatch --parsable "$@") || {
+        rm -rf "$snap"; die "sbatch failed; snapshot removed"
+    }
+    trap - ERR
+    jid=${out%%;*}
+
+    local info stdout stderr
+    info=$(scontrol show job "$jid" 2>/dev/null || true)
+    stdout=$(sed -n 's/.*StdOut=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+    stderr=$(sed -n 's/.*StdErr=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+    printf 'snap=%q\nsrc=%q\ncommit=%q\nstdout=%q\nstderr=%q\n' \
+        "$snap" "$src" "$sha" "$stdout" "$stderr" >"$rec/$jid"
+
+    # afterany fires on success, failure, timeout and cancellation alike.
+    local cj
+    cj=$(sbatch --parsable -J rci-cleanup -p cpufast -t 0:15:00 -c 1 --mem=1G \
+        -o "$rec/$jid.cleanup.log" --dependency="afterany:$jid" \
+        --wrap "bash -c $(printf %q "$(declare -f _cleanup); _cleanup $(printf '%q ' "$snap" "$src" "$jid")")") ||
+        echo "rci: WARNING cleanup job not submitted; remove $snap by hand" >&2
+    echo "rci: job $jid  commit ${sha:0:10}  snapshot $snap  cleanup ${cj:-none}" >&2
+    echo "$jid"
+}
+
+# Runs as its own SLURM job after the main one. Files the job wrote inside the
+# snapshot itself (not through a symlinked dir) are copied back to the source
+# checkout - never overwriting: a clash is saved as <file>.rci-<jobid>.
+_cleanup() {
+    local snap=$1 src=$2 jid=$3 ok=1 f d
+    case "$snap" in "$HOME"/.rci/runs/?*) ;; *) echo "refusing to delete $snap"; return 1 ;; esac
+    cd "$snap" || return 0
+    while IFS= read -r -d '' f; do
+        f=${f#./}; d="$src/$f"
+        [ -e "$d" ] && d="$d.rci-$jid"
+        if mkdir -p "$(dirname "$d")" && cp -p "$f" "$d"; then echo "kept $d"; else ok=0; fi
+    done < <(find . -newer .rci-snapshot -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0)
+    cd /
+    [ "$ok" = 1 ] && rm -rf "$snap" && echo "removed $snap" || echo "copy-back failed; kept $snap"
+}
+
+# Compact tab-separated job table: active, then failed, then completed. Array
+# tasks in the same state share a row ("123 x40"); failed ones are listed singly.
+_status() {
+    local ids sq=(--me) sa=(-S now-1days)
+    set -- ${*//,/ }
+    ids=$(IFS=,; echo "$*")
+    [ -z "$ids" ] || { sq=(-j "$ids"); sa=(-j "$ids"); }
+    {
+        squeue -h -r "${sq[@]}" -t PD,R,S,CF,CG -o 'Q|%i|%T|%M|%l||%R|%P|%j' 2>/dev/null || true
+        sacct -n -P --units=M "${sa[@]}" \
+            -o JobID,State,Elapsed,Timelimit,ExitCode,NodeList,Partition,JobName,MaxRSS | sed 's/^/A|/'
+    } | awk -F'|' -v ids="$ids" '
+        function secs(t,   d, h, n) {
+            n = split(t, d, "-"); split(d[n], h, ":")
+            return (n > 1 ? d[1] * 86400 : 0) + (h[3] == "" ? h[1] * 60 + h[2] : h[1] * 3600 + h[2] * 60 + h[3])
+        }
+        function add(id, st, el, lim, ex, where, part, name,   base, k, sec) {
+            base = id; sub(/_.*/, "", base); seen[base] = 1
+            sec = st == "COMPLETED" ? 3 : (st ~ ACTIVE ? 1 : 2)
+            k = id
+            if (id ~ /_/ && (sec != 2 || st == "CANCELLED" || ++nfail[base] > 10))
+                k = base SUBSEP st (st == "PENDING" ? where : "")
+            if (!(k in cnt)) {
+                key[++n] = k; first[k] = id; group[k] = base; section[k] = sec; state[k] = st
+                time[k] = el; limit[k] = lim; code[k] = ex; loc[k] = where; pt[k] = part; nm[k] = name
+            }
+            cnt[k]++
+            if (secs(el) > secs(time[k])) time[k] = el
+            if (loc[k] != where) loc[k] = "(several)"
+            if (code[k] != ex) code[k] = "(several)"
+            owner[id] = k
+        }
+        BEGIN {
+            ACTIVE = "^(PENDING|RUNNING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|SUSPENDED|CONFIGURING|COMPLETING|SIGNALING|STAGE_OUT|STOPPED)$"
+            cap = ids == "" ? 20 : 1e9
+        }
+        $1 == "Q" { if (ids == "" && $9 == "rci-cleanup") next
+                    b = $2; sub(/_.*/, "", b); live[$2] = queued[b] = 1
+                    add($2, $3, $4, $5, "", $7, $8, $9); next }
+        $2 ~ /\./ { b = $2; sub(/\..*/, "", b); k = owner[b]   # job step: only its memory matters
+                    if (k != "" && $10 + 0 > mem[k]) mem[k] = $10 + 0; next }
+        {
+            split($3, w, " ")
+            b = $2; sub(/_.*/, "", b)
+            if ($2 in live || (w[1] ~ ACTIVE && b in queued)) next
+            if (ids == "" && $9 == "rci-cleanup") next
+            add($2, w[1], $4, $5, $6, $7, $8, $9)
+        }
+        END {
+            if (n) print "JOBID\tSTATE\tTIME/LIMIT\tEXIT\tPEAKMEM\tNODE/REASON\tPARTITION\tNAME"
+            else if (ids == "") print "no active jobs, none ended in the last day"
+            for (s = 1; s <= 3; s++) {
+                shown = 0; left = 0
+                for (i = n; i >= 1; i--) {
+                    k = key[i]
+                    if (section[k] != s) continue
+                    if (++shown > cap) { left++; continue }
+                    printf "%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\n", \
+                        (cnt[k] > 1 ? group[k] " x" cnt[k] : first[k]), state[k], time[k], limit[k], \
+                        (code[k] == "" ? "-" : code[k]), (mem[k] ? sprintf("%.1fG", mem[k] / 1024) : "-"), \
+                        loc[k], pt[k], nm[k]
+                }
+                if (left) print "... " left " more " (s == 1 ? "active" : s == 2 ? "failed/cancelled" : "completed") " rows"
+            }
+            m = split(ids, want, ",")
+            for (i = 1; i <= m; i++) {
+                b = want[i]; sub(/_.*/, "", b)
+                if (!(b in seen)) { print "unknown job " want[i]; bad = 1 }
+            }
+            exit bad
+        }'
+}
+
+# One line per group of nodes that serve the same partitions.
+_avail() {
+    { sinfo -h -o 'P|%R|%a|%l' | sort -u; scontrol show node --oneliner; } | awk '
+        function val(key) {
+            return match($0, " " key "=[^ ]*") ? substr($0, RSTART + length(key) + 2, RLENGTH - length(key) - 2) : ""
+        }
+        function tres(s, key) {
+            return match("," s, "," key "=[0-9]+") ? substr("," s, RSTART + length(key) + 2, RLENGTH - length(key) - 2) + 0 : 0
+        }
+        /^P\|/ { split($0, f, "|"); if (f[3] == "up") limit[f[2]] = f[4]; next }
+        {
+            g = val("Partitions"); if (g == "") next
+            if (!(g in total)) order[++n] = g
+            total[g]++
+            if (tolower(val("State")) ~ /down|drain|fail|maint|not_responding/) next
+            up[g]++
+            cfg = val("CfgTRES"); al = val("AllocTRES")
+            c = tres(cfg, "cpu") - tres(al, "cpu"); u = tres(cfg, "gres/gpu") - tres(al, "gres/gpu")
+            m = int((val("RealMemory") - val("AllocMem")) / 1024)
+            cpu[g] += c; cput[g] += tres(cfg, "cpu"); gpu[g] += u; gput[g] += tres(cfg, "gres/gpu")
+            if (c > cmax[g]) cmax[g] = c
+            if (u > gmax[g]) gmax[g] = u
+            if (m > mmax[g]) mmax[g] = m
+            gres = val("Gres")
+            if (match(gres, /gpu:[A-Za-z][^:(,]*/)) type[g] = substr(gres, RSTART + 4, RLENGTH - 4)
+        }
+        END {
+            print "free/total; max = most free on any one node (each resource separately)"
+            for (i = 1; i <= n; i++) {
+                g = order[i]; out = ""
+                m = split(g, p, ",")
+                for (j = 1; j <= m; j++) if (p[j] in limit) out = out " " p[j] "(" limit[p[j]] ")"
+                if (out == "") continue
+                if (gput[g]) printf "gpu %d/%d max %d %s, ", gpu[g], gput[g], gmax[g], type[g]
+                printf "cpu %d/%d max %d, mem max %dG, nodes up %d/%d:%s\n", \
+                    cpu[g], cput[g], cmax[g], mmax[g], up[g], total[g], out
+            }
+        }'
+}
+
+_wait() {
+    local ids st rows id missing stuck tries=0
+    set -- ${*//,/ }
+    for id in "$@"; do [[ $id =~ ^[0-9]+([_+].*)?$ ]] || die "not a job id: $id"; done
+    ids=$(IFS=,; echo "$*")
+    while :; do
+        if rows=$(sacct -n -X -P -o JobID,State -j "$ids" 2>/dev/null); then
+            missing=""
+            for id in "$@"; do grep -qE "^${id%%[_+]*}[_+|]" <<<"$rows" || missing+=" $id"; done
+            if [ -n "$missing" ]; then
+                # Accounting can lag a fresh submit, so only give up after a few looks.
+                [ $((++tries)) -lt 4 ] || die "unknown job:$missing"
+                sleep "${RCI_POLL:-15}"; continue
+            fi
+            tries=0
+            st=$(cut -d'|' -f2 <<<"$rows" | awk '{print $1}' | sort -u)
+            grep -qE '^(PENDING|RUNNING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|SUSPENDED|CONFIGURING|COMPLETING|SIGNALING|STAGE_OUT|STOPPED)$' <<<"$st" || break
+        fi
+        # SLURM leaves these pending forever; `|| true` because squeue may fail briefly.
+        stuck=$(squeue -h -j "$ids" -t PD -o '%i %r' 2>/dev/null |
+            awk '$2 == "DependencyNeverSatisfied" {print $1}' | xargs) || true
+        [ -z "$stuck" ] || die "dependency can never be satisfied: $stuck (scancel it)"
+        sleep "${RCI_POLL:-60}"
+    done
+    _status "$@" || true
+    [ "$st" = COMPLETED ] && return
+    # Show why: the log tails of the first few failures.
+    for id in $(awk -F'|' '$2 !~ /^(COMPLETED|CANCELLED)/ && ++n <= 3 {print $1}' <<<"$rows"); do
+        echo "--- $id"
+        (_logs "$id" 20) 2>&1 || true
+    done
+    return 1
+}
+
+_logs() {
+    local jid=$1 n=${2:-100} snap="" src="" stdout="" stderr="" p seen="" info
+    if [ -f "$HOME/.rci/jobs/$jid" ]; then
+        . "$HOME/.rci/jobs/$jid"
+    elif [ -f "$HOME/.rci/jobs/${jid%%_*}" ]; then # array task: only the array has a record
+        . "$HOME/.rci/jobs/${jid%%_*}"
+        if info=$(scontrol show job "$jid" 2>/dev/null); then
+            stdout=$(sed -n 's/.*StdOut=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+            stderr=$(sed -n 's/.*StdErr=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+        else # 4294967294 is SLURM's "no task id yet" at submit time
+            stdout=${stdout//4294967294/${jid#*_}} stderr=${stderr//4294967294/${jid#*_}}
+        fi
+    else # not submitted via rci: ask SLURM (works until the job leaves its memory)
+        info=$(scontrol show job "$jid" 2>/dev/null) || die "no record of job $jid"
+        stdout=$(sed -n 's/.*StdOut=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+        stderr=$(sed -n 's/.*StdErr=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+    fi
+    for p in "$stdout" "$stderr"; do
+        [ -n "$p" ] && [ "$p" != "$seen" ] || continue
+        seen=$p
+        # Once the snapshot is gone the file lives at the same path in the source.
+        [ -e "$p" ] || [ -z "$snap" ] || p="$src${p#"$snap"}"
+        echo "==> $p"
+        tail -n "$n" "$p" 2>&1 || true
+    done
+}
+
+# ---------------------------------------------------------------- any machine --
+
+submit() {
+    local top sha prefix name id tmpidx tree
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || die "run inside the project's git repo"
+    prefix=$(git rev-parse --show-prefix)
+    cd "$top"
+
+    # Snapshot the working tree (tracked + untracked, minus ignored) as a commit,
+    # using a throwaway index so the user's index and branch stay untouched.
+    tmpidx=$(mktemp)
+    cp "$(git rev-parse --git-path index)" "$tmpidx" 2>/dev/null || true
+    GIT_INDEX_FILE=$tmpidx git add -A
+    tree=$(GIT_INDEX_FILE=$tmpidx git write-tree)
+    rm -f "$tmpidx"
+    if [ "$tree" = "$(git rev-parse 'HEAD^{tree}')" ]; then sha=$(git rev-parse HEAD)
+    else sha=$(git commit-tree "$tree" -p HEAD -m "rci snapshot"); fi
+    git submodule foreach --quiet \
+        'git diff --quiet HEAD || echo "rci: WARNING uncommitted changes in $displaypath are NOT in the snapshot" >&2'
+
+    name=$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")
+    id="$name-$(date +%y%m%d-%H%M%S)-${sha:0:8}-$$"
+
+    if on_login || shared_home; then
+        on_rci _submit "$top" "$sha" "$id" "$prefix" "$@"
+        return
+    fi
+    # Separate machine: push the snapshot commits into the RCI checkout under
+    # refs/rci/<id> (deleted again by _submit); its working tree is not touched.
+    local host rproj=${RCI_PROJECT:-projects/$name}
+    host=$(rci_host)
+    export GIT_SSH_COMMAND="ssh ${SSH_OPTS[*]}"
+    git push -q "$host:$rproj" "$sha:refs/rci/$id" ||
+        die "push to $host:$rproj failed (set RCI_PROJECT=<path under ~ on RCI> if it lives elsewhere)"
+    local p
+    while IFS= read -r p; do
+        git -C "$p" push -q "$host:$rproj/$p" "HEAD:refs/rci/$id" || die "push of submodule $p failed"
+    done < <(git submodule foreach --quiet 'echo "$sm_path"')
+    on_rci _submit "$rproj" "$sha" "$id" "$prefix" "$@"
+}
+
+usage() { sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+    submit) [ $# -gt 0 ] || usage 1; submit "$@" ;;
+    status) on_rci _status "$@" ;;
+    avail) on_rci _avail ;;
+    wait) [ $# -gt 0 ] || usage 1; on_rci _wait "$@" ;;
+    logs) [ $# -gt 0 ] || usage 1; on_rci _logs "$@" ;;
+    --) [ $# -gt 0 ] || usage 1; on_rci "$@" ;;
+    _submit | _wait | _logs | _status | _avail) "$cmd" "$@" ;; # entry point when run over ssh
+    -h | --help | help) usage ;;
+    *) usage 1 ;;
+esac
