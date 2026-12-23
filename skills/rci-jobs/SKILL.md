@@ -75,7 +75,9 @@ Do not poll `squeue` in a loop. Run `rci wait JOBID` as a background command
 (it checks `sacct` every 60 s, `RCI_POLL` to change) and continue when it exits;
 then read `rci logs JOBID` and the outputs. Exit status 0 means COMPLETED;
 otherwise the printed table shows FAILED / TIMEOUT / OUT_OF_MEMORY / CANCELLED,
-followed by the last 20 log lines of up to 3 failed jobs. An unknown job id is an error.
+followed by the last 20 log lines of up to 3 failed jobs. An unknown job id is an error,
+and so is a job whose dependency can never be satisfied: `wait` exits at once and
+leaves it pending, so `rci -- scancel` it.
 
 ## Getting results to a machine without the shared home
 

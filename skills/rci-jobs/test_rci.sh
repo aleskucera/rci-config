@@ -6,12 +6,13 @@ T=$(mktemp -d); trap 'rm -r -- "${T:?}"' EXIT
 mkdir -p "$T/bin" "$T/.rci/jobs" "$T/src"
 cat >"$T/bin/squeue" <<'S'
 #!/bin/bash
-case "$*" in *"-j 0"*) exit 0 ;; *"-j 10"* | *-r*--me*) echo 'Q|10_3|PENDING|0:00|5:00||(Priority)|cpu|arr' ;; esac
+case "$*" in *"-j 0"*) exit 0 ;; *"-j 12 "*) echo '12 DependencyNeverSatisfied' ;; *"-j 10"* | *-r*--me*) echo 'Q|10_3|PENDING|0:00|5:00||(Priority)|cpu|arr' ;; esac
 S
 cat >"$T/bin/sacct" <<'S'
 #!/bin/bash
 case "$*" in
     *99*) ;;
+    *"-j 12"*) echo '12|PENDING' ;;
     *"-o JobID,State "*) printf '%s\n' '10_0|COMPLETED' '10_1|COMPLETED' '10_2|FAILED' ;;
     *) printf '%s\n' '10_0|COMPLETED|00:00:09|00:05:00|0:0|n1|cpu|arr|' '10_0.batch|COMPLETED|00:00:09||0:0|n1||batch|2048.00M' \
         '10_1|COMPLETED|00:01:00|00:05:00|0:0|n2|cpu|arr|' '10_2|FAILED|00:00:03|00:05:00|3:0|n1|cpu|arr|' \
@@ -35,4 +36,6 @@ rc=0; out=$(run wait 10) || rc=$?
 has "$out" boom
 rc=0; out=$(run wait 99 2>&1) || rc=$?
 [ "$rc" = 1 ] && has "$out" "unknown job: 99"
+rc=0; out=$(run wait 12 2>&1) || rc=$?
+[ "$rc" = 1 ] && has "$out" "never be satisfied: 12"
 echo ok

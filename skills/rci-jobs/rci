@@ -241,7 +241,7 @@ _avail() {
 }
 
 _wait() {
-    local ids st rows id missing tries=0
+    local ids st rows id missing stuck tries=0
     set -- ${*//,/ }
     for id in "$@"; do [[ $id =~ ^[0-9]+([_+].*)?$ ]] || die "not a job id: $id"; done
     ids=$(IFS=,; echo "$*")
@@ -258,6 +258,10 @@ _wait() {
             st=$(cut -d'|' -f2 <<<"$rows" | awk '{print $1}' | sort -u)
             grep -qE '^(PENDING|RUNNING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|SUSPENDED|CONFIGURING|COMPLETING|SIGNALING|STAGE_OUT|STOPPED)$' <<<"$st" || break
         fi
+        # SLURM leaves these pending forever; `|| true` because squeue may fail briefly.
+        stuck=$(squeue -h -j "$ids" -t PD -o '%i %r' 2>/dev/null |
+            awk '$2 == "DependencyNeverSatisfied" {print $1}' | xargs) || true
+        [ -z "$stuck" ] || die "dependency can never be satisfied: $stuck (scancel it)"
         sleep "${RCI_POLL:-60}"
     done
     _status "$@" || true
