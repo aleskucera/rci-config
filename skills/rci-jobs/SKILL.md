@@ -56,8 +56,11 @@ Which checkout is the "RCI checkout":
   directory there first if needed: `rci -- mkdir -p projects/X/results/run1`.
 - Logs: `#SBATCH --output=slurm/out/%x_%j.out` (with `slurm/out/` ignored and
   present). SLURM does not create missing log directories.
-- In the job, `$RCI_COMMIT` is the snapshot commit and `$RCI_SRC` the checkout
-  path; record the commit next to results.
+- In the job, `$RCI_SNAPSHOT` is the snapshot root, `$RCI_COMMIT` the snapshot
+  commit and `$RCI_SRC` the checkout path. There is no `.git` in the snapshot:
+  log `$RCI_COMMIT`, not `git rev-parse HEAD`, and record it next to results.
+- `--wrap '...'` runs under `/bin/sh`: write `. ./.env`, not `source .env`
+  (sh looks only in PATH), or wrap in `bash -c`.
 - Pass per-run settings as `--export=ALL,SEED=1` or as script arguments.
 - Arrays and dependencies work as usual: `rci submit --array=0-4 ...`,
   `rci submit --dependency=afterok:123 ...`. Every submit is its own snapshot.
