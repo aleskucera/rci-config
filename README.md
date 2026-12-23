@@ -75,6 +75,32 @@ Put each project in `~/projects/<name>/`. The scripts look there and auto-detect
 
 Singularity images go in `/mnt/personal/<user>/singularity/<project>.sif`.
 
+## For coding agents: `rci` + the `rci-jobs` skill
+
+The commands below are interactive. Agents (Claude Code, Codex, Gemini CLI) use
+`rci` instead: one non-interactive command that works the same on the laptop,
+dgx07, dasenka and RCI itself, and a skill that tells agents how to use it.
+
+```bash
+bash install_agents.sh     # on each machine: ~/.local/bin/rci + skill symlinks
+```
+
+```bash
+rci submit [sbatch options] slurm/train.batch [args]   # prints the job id
+rci wait JOBID...                                       # exit 0 iff all COMPLETED
+rci logs JOBID [N]
+rci -- squeue --me                                      # anything on the login node
+```
+
+`rci submit` runs every job from its own snapshot of the git working tree
+(uncommitted changes included) under `~/.rci/runs/`, so editing code or batch files
+afterwards cannot change a queued or running job. Git-ignored paths (`.venv`,
+`checkpoints/`, `slurm/out/`, ...) are symlinked from the checkout, and an
+`afterany` cleanup job removes the snapshot when the job ends. From machines
+without the RCI home (laptop, dasenka) the snapshot is pushed to
+`~/projects/<repo>` on RCI first. Details and batch-script rules:
+[`skills/rci-jobs/SKILL.md`](skills/rci-jobs/SKILL.md).
+
 ## Commands (on RCI)
 
 | Command | What it does |

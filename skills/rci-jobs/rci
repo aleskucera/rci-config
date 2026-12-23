@@ -1,0 +1,211 @@
+#!/bin/bash
+# rci - non-interactive SLURM access to the RCI cluster from any machine.
+#
+#   rci submit [sbatch options] script.batch [script args]   prints the job id
+#   rci wait JOBID...      block until the jobs end; exit 0 only if all COMPLETED
+#   rci logs JOBID [N]     last N (default 100) lines of the job's stdout/stderr
+#   rci -- CMD [ARGS]      run any command on the login node (squeue, scancel, ...)
+#
+# On the RCI login node it calls SLURM directly; anywhere else it runs itself on
+# the login node over ssh, so nothing has to be installed on RCI for it to work.
+# `submit` runs the job from a frozen snapshot of the current git tree (see
+# SKILL.md next to this file); a follow-up job deletes the snapshot afterwards.
+set -euo pipefail
+
+SELF=$(realpath "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo "$0")
+die() { echo "rci: $*" >&2; exit 1; }
+SSH_OPTS=(-o BatchMode=yes -o LogLevel=ERROR)
+
+rci_host() {
+    [ -n "${RCI_HOST:-}" ] && { echo "$RCI_HOST"; return; }
+    # Use the `rci` ssh alias where one is configured, else the login node directly.
+    if [ "$(ssh -G rci 2>/dev/null | awk '$1=="hostname"{print $2}')" != rci ]; then echo rci
+    else echo login3.rci.cvut.cz; fi
+}
+
+# True on a machine whose sbatch can reach the controller (the login node).
+# dgx07 has sbatch too, but the controller refuses it there.
+on_login() {
+    [ -z "${RCI_HOST:-}" ] && command -v squeue >/dev/null &&
+        timeout 5 squeue -h --me -j 0 >/dev/null 2>&1
+}
+
+# True when $HOME is the RCI home share, so the login node sees this checkout as-is.
+# ponytail: matches RCI's NFS export name; set RCI_SHARED=0/1 if it ever changes.
+shared_home() {
+    case "${RCI_SHARED:-}" in 1) return 0 ;; 0) return 1 ;; esac
+    df -P "$HOME" 2>/dev/null | awk 'NR==2{exit !($1 ~ /^rcidata:/)}'
+}
+
+# Run an internal function (or plain command) on the login node.
+on_rci() {
+    if on_login; then "$@"; return; fi
+    local q; q=$(printf '%q ' "$@")
+    # The script ships itself over stdin; internal functions start with `_`.
+    case "$1" in
+        _*) ssh "${SSH_OPTS[@]}" "$(rci_host)" "bash -s -- $q" <"$SELF" ;;
+        *) ssh "${SSH_OPTS[@]}" "$(rci_host)" "$q" ;;
+    esac
+}
+
+# ---------------------------------------------------------------- login node --
+
+# _submit SRC SHA ID PREFIX [sbatch args...]
+_submit() {
+    local src=$1 sha=$2 id=$3 prefix=$4; shift 4
+    case "$src" in /*) ;; *) src="$HOME/$src" ;; esac
+    [ -d "$src" ] || die "no checkout at $src on RCI (clone the project there first)"
+    local snap="$HOME/.rci/runs/$id" rec="$HOME/.rci/jobs"
+    mkdir -p "$snap" "$rec"
+    trap 'rm -rf "$snap"' ERR
+
+    git -C "$src" archive "$sha" | tar -x -C "$snap"
+    # Submodules (one level): extract each recorded commit from its own repo.
+    git -C "$src" ls-tree -r "$sha" | while IFS=$'\t' read -r meta path; do
+        set -- $meta
+        [ "$2" = commit ] || continue
+        [ -e "$src/$path/.git" ] || die "submodule $path is not initialised in $src"
+        mkdir -p "$snap/$path"
+        git -C "$src/$path" archive "$3" | tar -x -C "$snap/$path"
+        git -C "$src/$path" update-ref -d "refs/rci/$id" 2>/dev/null || true
+    done
+    git -C "$src" update-ref -d "refs/rci/$id" 2>/dev/null || true
+
+    # Git-ignored inputs and output dirs (.venv, .env, checkpoints/, logs/,
+    # slurm/out/, ...) are symlinked back to the source checkout, so jobs find
+    # their inputs and whatever they write there outlives the snapshot.
+    git -C "$src" ls-files -z -o -i --exclude-standard --directory |
+        while IFS= read -r -d '' p; do
+            p=${p%/}
+            case "/$p/" in */__pycache__/* | */.pytest_cache/* | */.ruff_cache/*) continue ;; esac
+            [ -e "$snap/$p" ] || [ -L "$snap/$p" ] && continue
+            mkdir -p "$(dirname "$snap/$p")"
+            ln -s "$src/$p" "$snap/$p"
+        done
+    printf 'commit=%s\nsrc=%s\n' "$sha" "$src" >"$snap/.rci-snapshot"
+
+    cd "$snap/$prefix"
+    local out jid
+    out=$(RCI_COMMIT=$sha RCI_SRC=$src RCI_SNAPSHOT=$snap sbatch --parsable "$@") || {
+        rm -rf "$snap"; die "sbatch failed; snapshot removed"
+    }
+    trap - ERR
+    jid=${out%%;*}
+
+    local info stdout stderr
+    info=$(scontrol show job "$jid" 2>/dev/null || true)
+    stdout=$(sed -n 's/.*StdOut=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+    stderr=$(sed -n 's/.*StdErr=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+    printf 'snap=%q\nsrc=%q\ncommit=%q\nstdout=%q\nstderr=%q\n' \
+        "$snap" "$src" "$sha" "$stdout" "$stderr" >"$rec/$jid"
+
+    # afterany fires on success, failure, timeout and cancellation alike.
+    local cj
+    cj=$(sbatch --parsable -J rci-cleanup -p cpufast -t 0:15:00 -c 1 --mem=1G \
+        -o "$rec/$jid.cleanup.log" --dependency="afterany:$jid" \
+        --wrap "bash -c $(printf %q "$(declare -f _cleanup); _cleanup $(printf '%q ' "$snap" "$src" "$jid")")") ||
+        echo "rci: WARNING cleanup job not submitted; remove $snap by hand" >&2
+    echo "rci: job $jid  commit ${sha:0:10}  snapshot $snap  cleanup ${cj:-none}" >&2
+    echo "$jid"
+}
+
+# Runs as its own SLURM job after the main one. Files the job wrote inside the
+# snapshot itself (not through a symlinked dir) are copied back to the source
+# checkout - never overwriting: a clash is saved as <file>.rci-<jobid>.
+_cleanup() {
+    local snap=$1 src=$2 jid=$3 ok=1 f d
+    case "$snap" in "$HOME"/.rci/runs/?*) ;; *) echo "refusing to delete $snap"; return 1 ;; esac
+    cd "$snap" || return 0
+    while IFS= read -r -d '' f; do
+        f=${f#./}; d="$src/$f"
+        [ -e "$d" ] && d="$d.rci-$jid"
+        if mkdir -p "$(dirname "$d")" && cp -p "$f" "$d"; then echo "kept $d"; else ok=0; fi
+    done < <(find . -newer .rci-snapshot -type f ! -path '*/__pycache__/*' ! -name '*.pyc' -print0)
+    cd /
+    [ "$ok" = 1 ] && rm -rf "$snap" && echo "removed $snap" || echo "copy-back failed; kept $snap"
+}
+
+_wait() {
+    local ids st
+    ids=$(IFS=,; echo "$*")
+    while :; do
+        st=$(sacct -n -X -P -o State -j "$ids" 2>/dev/null | awk '{print $1}' | sort -u)
+        [ -n "$st" ] && ! grep -qE '^(PENDING|RUNNING|REQUEUED|REQUEUE_HOLD|REQUEUE_FED|RESIZING|SUSPENDED|CONFIGURING|COMPLETING|SIGNALING|STAGE_OUT|STOPPED)$' <<<"$st" && break
+        sleep "${RCI_POLL:-60}"
+    done
+    sacct -X -j "$ids" -o JobID%18,JobName%28,Partition%14,State%14,ExitCode,Elapsed,NodeList%12
+    [ "$st" = COMPLETED ]
+}
+
+_logs() {
+    local jid=$1 n=${2:-100} snap="" src="" stdout="" stderr="" p seen=""
+    if [ -f "$HOME/.rci/jobs/$jid" ]; then
+        . "$HOME/.rci/jobs/$jid"
+    else # not submitted via rci: ask SLURM (works until the job leaves its memory)
+        local info; info=$(scontrol show job "$jid" 2>/dev/null) || die "no record of job $jid"
+        stdout=$(sed -n 's/.*StdOut=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+        stderr=$(sed -n 's/.*StdErr=\([^ ]*\).*/\1/p' <<<"$info" | head -1)
+    fi
+    for p in "$stdout" "$stderr"; do
+        [ -n "$p" ] && [ "$p" != "$seen" ] || continue
+        seen=$p
+        # Once the snapshot is gone the file lives at the same path in the source.
+        [ -e "$p" ] || [ -z "$snap" ] || p="$src${p#"$snap"}"
+        echo "==> $p"
+        tail -n "$n" "$p" 2>&1 || true
+    done
+}
+
+# ---------------------------------------------------------------- any machine --
+
+submit() {
+    local top sha prefix name id tmpidx tree
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || die "run inside the project's git repo"
+    prefix=$(git rev-parse --show-prefix)
+    cd "$top"
+
+    # Snapshot the working tree (tracked + untracked, minus ignored) as a commit,
+    # using a throwaway index so the user's index and branch stay untouched.
+    tmpidx=$(mktemp)
+    cp "$(git rev-parse --git-path index)" "$tmpidx" 2>/dev/null || true
+    GIT_INDEX_FILE=$tmpidx git add -A
+    tree=$(GIT_INDEX_FILE=$tmpidx git write-tree)
+    rm -f "$tmpidx"
+    if [ "$tree" = "$(git rev-parse 'HEAD^{tree}')" ]; then sha=$(git rev-parse HEAD)
+    else sha=$(git commit-tree "$tree" -p HEAD -m "rci snapshot"); fi
+    git submodule foreach --quiet \
+        'git diff --quiet HEAD || echo "rci: WARNING uncommitted changes in $displaypath are NOT in the snapshot" >&2'
+
+    name=$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")
+    id="$name-$(date +%y%m%d-%H%M%S)-${sha:0:8}-$$"
+
+    if on_login || shared_home; then
+        on_rci _submit "$top" "$sha" "$id" "$prefix" "$@"
+        return
+    fi
+    # Separate machine: push the snapshot commits into the RCI checkout under
+    # refs/rci/<id> (deleted again by _submit); its working tree is not touched.
+    local host rproj=${RCI_PROJECT:-projects/$name}
+    host=$(rci_host)
+    export GIT_SSH_COMMAND="ssh ${SSH_OPTS[*]}"
+    git push -q "$host:$rproj" "$sha:refs/rci/$id" ||
+        die "push to $host:$rproj failed (set RCI_PROJECT=<path under ~ on RCI> if it lives elsewhere)"
+    local p
+    while IFS= read -r p; do
+        git -C "$p" push -q "$host:$rproj/$p" "HEAD:refs/rci/$id" || die "push of submodule $p failed"
+    done < <(git submodule foreach --quiet 'echo "$sm_path"')
+    on_rci _submit "$rproj" "$sha" "$id" "$prefix" "$@"
+}
+
+usage() { sed -n '2,12p' "$SELF" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+    submit) [ $# -gt 0 ] || usage 1; submit "$@" ;;
+    wait) [ $# -gt 0 ] || usage 1; on_rci _wait "$@" ;;
+    logs) [ $# -gt 0 ] || usage 1; on_rci _logs "$@" ;;
+    --) [ $# -gt 0 ] || usage 1; on_rci "$@" ;;
+    _submit | _wait | _logs) "$cmd" "$@" ;; # entry point when run over ssh
+    -h | --help | help) usage ;;
+    *) usage 1 ;;
+esac
